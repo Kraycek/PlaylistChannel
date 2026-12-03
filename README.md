@@ -20,8 +20,6 @@ The plugin now exposes an M3U lineup, an XMLTV guide, and an on-demand MPEG-TS s
 ## Target deployment
 
 - Image: `lscr.io/linuxserver/jellyfin:latest` (server reports 12.4)
-- Jellyfin config mount: `/volume1/docker/entertain/jellyfin:/config`
-- Media mount: `/volume3/medien:/media`
 - Time zone: `Europe/Berlin`
 - Playback: start processing on tune and use stream copy; Jellyfin may transcode if the client requires it
 
