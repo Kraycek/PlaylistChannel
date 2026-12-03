@@ -1,0 +1,10 @@
+{
+  "guid": "d97d5c7e-d32e-44a7-a6c3-66ff99025df1",
+  "version": "0.1.0.0",
+  "targetAbi": "12.4.0.0",
+  "status": "Active",
+  "autoUpdate": false,
+  "assemblies": [
+    "Jellyfin.Plugin.PlaylistChannels.dll"
+  ]
+}
