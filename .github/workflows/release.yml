@@ -1,0 +1,117 @@
+name: Publish Jellyfin plugin release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build plugin package
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Release tags must use vMAJOR.MINOR.PATCH.REVISION, for example v0.1.0.0" >&2
+            exit 1
+          fi
+
+          dotnet publish PlaylistChannels.csproj --configuration Release \
+            --output publish \
+            -p:Version="$VERSION" \
+            -p:AssemblyVersion="$VERSION" \
+            -p:FileVersion="$VERSION"
+
+          PACKAGE_DIR="PlaylistChannels_${VERSION}"
+          mkdir -p "artifacts/$PACKAGE_DIR"
+          cp publish/Jellyfin.Plugin.PlaylistChannels.dll "artifacts/$PACKAGE_DIR/"
+          jq --arg version "$VERSION" '.version = $version' publish/meta.json > "artifacts/$PACKAGE_DIR/meta.json"
+          (cd artifacts && zip -qr "PlaylistChannels_${VERSION}.zip" "$PACKAGE_DIR")
+
+          ASSET="artifacts/PlaylistChannels_${VERSION}.zip"
+          CHECKSUM="$(md5sum "$ASSET" | cut -d ' ' -f 1)"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "asset=$ASSET" >> "$GITHUB_OUTPUT"
+          echo "checksum=$CHECKSUM" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" "${{ steps.package.outputs.asset }}" \
+            --title "Playlist Channels ${{ steps.package.outputs.version }}" \
+            --notes "Jellyfin 12.4 plugin release. See the repository README for features and installation notes."
+
+      - name: Update Jellyfin repository manifest
+        env:
+          VERSION: ${{ steps.package.outputs.version }}
+          CHECKSUM: ${{ steps.package.outputs.checksum }}
+          TAG: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          git switch -C main origin/main
+          git pull --ff-only origin main
+          python3 - <<'PY'
+          import json
+          import os
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          guid = "d97d5c7e-d32e-44a7-a6c3-66ff99025df1"
+          release_url = (
+              f"https://github.com/{os.environ['REPOSITORY']}/releases/download/"
+              f"{os.environ['TAG']}/PlaylistChannels_{version}.zip"
+          )
+          manifest_path = Path("manifest.json")
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          plugin = next((entry for entry in manifest if entry.get("guid") == guid), None)
+          if plugin is None:
+              plugin = {
+                  "guid": guid,
+                  "name": "Playlist Channels",
+                  "description": "Clock-addressable channels from Jellyfin playlists.",
+                  "overview": "Creates repeating Live TV channels from Jellyfin playlists.",
+                  "owner": "Kraycek",
+                  "category": "General",
+                  "versions": [],
+              }
+              manifest.append(plugin)
+
+          versions = plugin.setdefault("versions", [])
+          versions[:] = [item for item in versions if item.get("version") != version]
+          versions.insert(0, {
+              "version": version,
+              "changelog": "Build and release from the tagged source revision.",
+              "targetAbi": "12.4.0.0",
+              "sourceUrl": release_url,
+              "checksum": os.environ["CHECKSUM"],
+              "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+          })
+          manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PY
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add manifest.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Update Jellyfin plugin manifest for ${VERSION}"
+            git push origin main
+          fi

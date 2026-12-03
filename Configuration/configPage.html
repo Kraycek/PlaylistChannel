@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Playlist Channels</title>
+</head>
+<body>
+  <div id="PlaylistChannelsConfigPage" data-role="page" class="page type-interior pluginConfigurationPage">
+    <div data-role="content">
+      <div class="content-primary">
+        <h1>Playlist Channels</h1>
+        <p>Wähle Jellyfin-Playlisten aus. Für jede Auswahl wird ein eigener Kanal-Zeitplan angelegt.</p>
+        <div id="playlistList" class="verticalSection"></div>
+        <p>Der Kanalstream wird nur beim Einschalten gestartet und zunächst ohne Neukodierung verbunden. Jellyfin kann bei Bedarf für den jeweiligen Client transcodieren.</p>
+        <div class="verticalSection">
+          <h2>Live-TV-Quellen für Jellyfin</h2>
+          <p>Beim Speichern registriert das Plugin die M3U-Kanäle und den XMLTV-Programmführer automatisch. Die URLs sind für eine manuelle Fehlersuche gedacht.</p>
+          <label>M3U-Tuner</label>
+          <input id="m3uUrl" type="text" readonly style="width:100%">
+          <label>Programmführer (XMLTV)</label>
+          <input id="guideUrl" type="text" readonly style="width:100%">
+        </div>
+        <button id="saveButton" is="emby-button" type="button" class="raised button-submit block">
+          <span>Speichern</span>
+        </button>
+        <div id="status" role="status" aria-live="polite"></div>
+      </div>
+    </div>
+    <script>
+      (function () {
+        const pluginId = 'd97d5c7e-d32e-44a7-a6c3-66ff99025df1';
+        let currentConfig = {};
+        let playlists = [];
+
+        function escapeHtml(value) {
+          return String(value).replace(/[&<>"']/g, function (char) {
+            return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char];
+          });
+        }
+
+        function render() {
+          const selected = new Map((currentConfig.Schedules || []).map(function (item) {
+            return [String(item.PlaylistId).toLowerCase(), item];
+          }));
+          const list = document.getElementById('playlistList');
+          if (!playlists.length) {
+            list.innerHTML = '<p>Für dein Konto wurden keine Playlisten gefunden.</p>';
+            return;
+          }
+
+          list.innerHTML = playlists.map(function (playlist) {
+            const id = String(playlist.Id).toLowerCase();
+            const saved = selected.get(id);
+            const checked = saved ? ' checked' : '';
+            const kind = saved && saved.MediaKind === 'Series' ? 'Series' : 'Movies';
+            const channelNumber = saved && saved.ChannelNumber != null ? saved.ChannelNumber : '';
+            return '<div class="paperList" style="padding:1em;margin:.5em 0">' +
+              '<label class="checkboxContainer"><input class="playlistToggle" type="checkbox" data-id="' + escapeHtml(playlist.Id) + '"' + checked + '>' +
+              '<span>' + escapeHtml(playlist.Name) + '</span></label>' +
+              '<label>Inhalt&nbsp;<select class="mediaKind" data-id="' + escapeHtml(playlist.Id) + '">' +
+              '<option value="Movies"' + (kind === 'Movies' ? ' selected' : '') + '>Filme</option>' +
+              '<option value="Series"' + (kind === 'Series' ? ' selected' : '') + '>Serienfolgen</option>' +
+              '</select></label>' +
+              '<label style="display:block;margin-top:.75em">Kanalnummer&nbsp;<input class="channelNumber" data-id="' + escapeHtml(playlist.Id) + '" type="number" min="1" step="1" value="' + escapeHtml(channelNumber) + '" placeholder="automatisch"></label>' +
+              '<small>Das Bild der Playlist wird als Kanallogo verwendet, sofern vorhanden.</small></div>';
+          }).join('');
+        }
+
+        async function load() {
+          const userId = ApiClient.getCurrentUserId();
+          const [items, config] = await Promise.all([
+            ApiClient.getItems(userId, { IncludeItemTypes: 'Playlist', Recursive: true, SortBy: 'SortName' }),
+            ApiClient.getPluginConfiguration(pluginId)
+          ]);
+          playlists = items.Items || [];
+          currentConfig = config || {};
+          if (!currentConfig.StreamToken) {
+            currentConfig.StreamToken = crypto.randomUUID().replace(/-/g, '');
+          }
+          const feedRoot = 'http://127.0.0.1:8096/PlaylistChannels/';
+          const tokenQuery = '?token=' + encodeURIComponent(currentConfig.StreamToken);
+          document.getElementById('m3uUrl').value = feedRoot + 'channels.m3u' + tokenQuery;
+          document.getElementById('guideUrl').value = feedRoot + 'guide.xml' + tokenQuery;
+          render();
+        }
+
+        function berlinMidnightUtc() {
+          const now = new Date();
+          const parts = new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'Europe/Berlin', year: 'numeric', month: '2-digit', day: '2-digit'
+          }).formatToParts(now).reduce(function (result, part) {
+            result[part.type] = part.value;
+            return result;
+          }, {});
+          const localDateAsUtc = Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day));
+          const offsetParts = new Intl.DateTimeFormat('en-GB', {
+            timeZone: 'Europe/Berlin', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+          }).formatToParts(new Date(localDateAsUtc)).reduce(function (result, part) {
+            result[part.type] = part.value;
+            return result;
+          }, {});
+          const offsetAtUtcMidnight = Number(offsetParts.hour) * 3600000 + Number(offsetParts.minute) * 60000 + Number(offsetParts.second) * 1000;
+          return new Date(localDateAsUtc - offsetAtUtcMidnight).toISOString();
+        }
+
+        async function save() {
+          const oldSchedules = new Map((currentConfig.Schedules || []).map(function (item) {
+            return [String(item.PlaylistId).toLowerCase(), item];
+          }));
+          const selectedIds = Array.from(document.querySelectorAll('.playlistToggle:checked')).map(function (input) {
+            return input.dataset.id;
+          });
+          const schedules = selectedIds.map(function (id) {
+            const key = String(id).toLowerCase();
+            const old = oldSchedules.get(key);
+            const playlist = playlists.find(function (item) { return String(item.Id).toLowerCase() === key; });
+            const kind = document.querySelector('.mediaKind[data-id="' + id + '"]').value;
+            return {
+              PlaylistId: id,
+              OwnerUserId: ApiClient.getCurrentUserId(),
+              ChannelName: old && old.ChannelName ? old.ChannelName : playlist.Name,
+              ChannelNumber: (function () {
+                const value = document.querySelector('.channelNumber[data-id="' + id + '"]').value;
+                return value ? Number(value) : null;
+              })(),
+              MediaKind: kind,
+              AnchorUtc: old && old.AnchorUtc ? old.AnchorUtc : berlinMidnightUtc()
+            };
+          });
+          currentConfig.Schedules = schedules;
+          currentConfig.TimeZoneId = 'Europe/Berlin';
+          await ApiClient.updatePluginConfiguration(pluginId, currentConfig);
+          await ApiClient.ajax({ url: ApiClient.getUrl('PlaylistChannels/activate'), type: 'POST' });
+          document.getElementById('status').textContent = 'Gespeichert. Playlist-Kanäle und Programmführer sind in Jellyfin Live TV registriert.';
+        }
+
+        document.getElementById('saveButton').addEventListener('click', function () {
+          save().catch(function (error) {
+            document.getElementById('status').textContent = 'Speichern fehlgeschlagen: ' + error.message;
+          });
+        });
+        load().catch(function (error) {
+          document.getElementById('status').textContent = 'Laden fehlgeschlagen: ' + error.message;
+        });
+      })();
+    </script>
+  </div>
+</body>
+</html>
